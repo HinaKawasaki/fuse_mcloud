@@ -79,6 +79,10 @@ def _lan_addresses() -> list[str]:
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             address = info[4][0]
+            if not isinstance(address, str):
+                # AF_INET 的 sockaddr 一定是 (host, port)；这里只是把 typeshed 的
+                # 联合类型收窄掉，免得 mypy 报 int 没有 startswith。
+                continue
             if address not in addresses and not address.startswith("127."):
                 addresses.append(address)
     except OSError:
