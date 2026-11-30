@@ -614,9 +614,20 @@ class Web139Client:
 
     # ------------------------------------------------------------------ 读
 
-    def iter_files(self, parent_id: str = "/", page_size: int = 500) -> Iterator[WebFile]:
-        """按页遍历目录（服务端游标分页）。"""
+    def iter_file_pages(
+        self,
+        parent_id: str = "/",
+        page_size: int = 500,
+        first_page_size: Optional[int] = None,
+    ) -> Iterator[List[WebFile]]:
+        """按服务端分页返回原始页（游标分页）。
+
+        ``first_page_size`` 只作用于第一页：FUSE 的增量列举希望首屏尽快出现，
+        小页 + 后续大页的总耗时几乎不变（多一次请求，约 0.5 秒）。
+        每页边界由服务端决定，调用方不要假设「每页一定有 page_size 条」。
+        """
         cursor = ""
+        size = int(first_page_size or page_size)
         while True:
             doc = self._retry_read(
                 self._post_json,
@@ -625,16 +636,26 @@ class Web139Client:
                     # 不请求缩略图：FUSE 用不到，省掉每页的 URL 生成与服务端开销
                     "orderBy": "updated_at",
                     "orderDirection": "DESC",
-                    "pageInfo": {"pageCursor": cursor, "pageSize": page_size},
+                    "pageInfo": {"pageCursor": cursor, "pageSize": size},
                     "parentFileId": parent_id,
                 },
             )
             data = self._data(doc)
-            for item in data.get("items") or []:
-                yield WebFile.from_api(item, parent_id)
+            yield [WebFile.from_api(item, parent_id) for item in data.get("items") or []]
             cursor = str(data.get("nextPageCursor") or "")
             if not cursor:
                 return
+            size = page_size
+
+    def iter_files(
+        self,
+        parent_id: str = "/",
+        page_size: int = 500,
+        first_page_size: Optional[int] = None,
+    ) -> Iterator[WebFile]:
+        """按页遍历目录，拍平成单个文件流。"""
+        for page in self.iter_file_pages(parent_id, page_size, first_page_size):
+            yield from page
 
     def list_files(self, parent_id: str = "/", page_size: int = 500) -> List[WebFile]:
         return list(self.iter_files(parent_id, page_size))

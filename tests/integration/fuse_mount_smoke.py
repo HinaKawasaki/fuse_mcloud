@@ -84,6 +84,22 @@ class FakeCloud:
             for item in self.dirs.get(dir_file_id, [])
         ]
 
+    def iter_directory(
+        self, dir_file_id, page_limit=500, first_page_limit=None, max_items=50000
+    ):
+        """按页返回，模拟云端游标分页（readdir 的增量列举）。"""
+        items = self.list_directory(dir_file_id)[:max_items]
+        size = max(1, int(first_page_limit or page_limit))
+        step = max(1, int(page_limit))
+        index = 0
+        if not items:
+            yield []
+            return
+        while index < len(items):
+            yield items[index : index + size]
+            index += size
+            size = step
+
     # --- 读 ---
     def download_file(self, file_id, local_save_path):
         path = Path(local_save_path)

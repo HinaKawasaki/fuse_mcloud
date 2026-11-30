@@ -47,6 +47,7 @@
 | `fsutil.py` | 判断目录在 tmpfs 还是持久盘 |
 | `lock.py` | 同一缓存目录的 `flock` 互斥 |
 | `setup.py` + `tui.py` | 首次设置向导（curses）与行模式 |
+| `webui.py` | 一次性设置页：仅 setup 期间存活，token 链接 60 秒一次性有效 |
 | `service.py` | `systemd --user` 单元生成、安装、状态 |
 | `sdnotify.py` | `READY` / `STATUS` / `EXTEND_TIMEOUT_USEC` |
 
@@ -103,7 +104,9 @@ mcloud-fuse
 
 ## 目录充填
 
-`DirectoryTree.populate_directory` 是目录视图唯一入口：
+`DirectoryTree` 是目录视图唯一入口，有两条路径：
+
+**一次性充填**（`populate_directory`，创建/改名后的对账、测试与老调用方）：
 
 1. 过滤历史内部目录（`.TrashBin` / `.MCloudHydrate`）；
 2. 同名去重：云端允许同名，POSIX 不允许；优先保留本地已映射的 fileId，否则取
@@ -111,8 +114,33 @@ mcloud-fuse
 3. 索引宽限期：本地刚创建的节点在云端索引里可能还查不到，默认保留 300 秒；
 4. 对账清理：本轮云端没返回且不在宽限期的旧子节点会被移除。
 
-`MetaCache` 对 `getattr` / `readdir` 做 TTL 缓存（默认 60 秒），并用 LRU 限制条数
-（默认 4096），避免浏览超大目录时内存无限增长。
+**分片充填**（`readdir` 的默认路径）：
+
+```text
+opendir(inode) ──► FUSE readdir(start_id=0)
+                     ├─ 已有子节点（inode 升序）> start_id → 回给内核
+                     └─ 没有可回的 → 拉一页 /file/list（首屏 100 条，后续 500 条）
+                          └─ populate_listing_page（只登记，不对账）
+                               └─ 内核带新 next_id 再来，直到游标结束
+                                    └─ finalize_directory_listing（对账 + 标记已加载）
+```
+
+- 一次 `readdir` 最多拉一页、最多回 `READDIR_REPLY_LIMIT` 条，所以首屏延迟
+  是一页的时间，而不是整个目录（1.2 万项原本要 50 秒）；
+- `next_id` 仍然用 inode：inode 全局单调递增，新条目的 inode 一定比已回的大，
+  中途新增不会造成重复或跳过（见 [readdir 事故复盘](postmortem-readdir.md)）；
+- **对账只在游标结束时做**：还没拉到的页不能当成「云端已删除」，否则分页会把
+  后面的子节点误删；一次列举的 `seen_names` / `seen_inodes` 由所有页共享；
+- `lookup` / `unlink` / `rename` 需要「名字全集」，走 `_load_directory`：共享
+  同一个分页状态把剩余页拉完，不会把 `readdir` 已经拉过的页再拉一遍；
+- 半途失败（网络/鉴权）会丢弃分页状态并返回 errno；下次列举从第一页重来，
+  不会留下一个错位的游标；
+- 状态按目录保留，最多 `READDIR_MAX_ACTIVE_LISTINGS` 份（默认 64，LRU 淘汰）；
+  被淘汰只是丢掉进度，不影响正确性。
+
+`MetaCache` 对 `getattr` 做 TTL 缓存（默认 60 秒），并用 LRU 限制条数
+（默认 4096），避免浏览超大目录时内存无限增长；`readdir` 的目录视图由
+`DirectoryTree` 的「已加载」标记 + 分页状态维护，不再走 60 秒快照缓存。
 
 ## 懒加载读路径
 

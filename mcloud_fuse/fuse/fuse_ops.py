@@ -5,8 +5,9 @@ import stat
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Iterator, List, Optional
 
 import pyfuse3
 import trio
@@ -19,12 +20,41 @@ from mcloud_fuse.client.wrapper import (
     MCloudAuthException,
     MCloudConflictError,
 )
-from mcloud_fuse.config import QUOTA_CACHE_TTL, UPLOAD_KEEP_CACHE
+from mcloud_fuse.config import (
+    IO_READ_TIMEOUT_SEC,
+    IO_WRITE_TIMEOUT_SEC,
+    QUOTA_CACHE_TTL,
+    READDIR_FIRST_PAGE,
+    READDIR_MAX_ACTIVE_LISTINGS,
+    READDIR_PAGE_SIZE,
+    READDIR_REPLY_LIMIT,
+    UPLOAD_KEEP_CACHE,
+)
 from mcloud_fuse.journal import BUILDING
 from mcloud_fuse.mapping.id_map import PENDING_FILE_ID_PREFIX, InodeEntry, InodeMapper
 from mcloud_fuse.mapping.tree import DirectoryTree
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _DirectoryListing:
+    """一次尚未走完的目录列举：按页拉取，游标结束才算完成。
+
+    同一个目录的 readdir 与 lookup 共享这份状态：谁先触发下一页，另一条路径
+    就直接用已经充填好的子节点，不会从第一页重新拉一遍。
+    """
+
+    parent_inode: int
+    pages: Iterator[List[CloudItem]]
+    # 本次列举已经出现过的名字/inode（跨页去重 + 结尾对账）
+    seen_names: set = field(default_factory=set)
+    seen_inodes: set = field(default_factory=set)
+    done: bool = False
+    pages_fetched: int = 0
+    started_at: float = field(default_factory=time.monotonic)
+    # 只在工作线程里持有：一页的网络请求 + 充填是原子的，别的请求最多等一页
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class MCloudFuseOps(pyfuse3.Operations):
@@ -34,6 +64,9 @@ class MCloudFuseOps(pyfuse3.Operations):
     设计要点：
     - readdir / lookup 只使用当前目录自身的 fileId 调 ``list_directory``，
       绝不使用全盘搜索，否则会把整个云盘的条目拍平到当前目录（历史 bug）。
+    - 大目录**分片列举**：readdir 拉一页回一页（首屏 100 条），不再等整目录
+      拉完才吐第一条；游标走到结尾才做对账清理。``ls`` 仍会读到 EOF，但文件
+      管理器/补全能立刻看到内容。
     - 所有阻塞式网络 / 磁盘 I/O 都通过 ``trio.to_thread.run_sync`` 放到工作线程，
       避免阻塞 pyfuse3 的 trio 事件循环。
     - 写入采用写回缓存：write 先落本地暂存文件，release/fsync 时整文件上传。
@@ -84,15 +117,48 @@ class MCloudFuseOps(pyfuse3.Operations):
         # statfs 配额缓存：(到期时间, DiskQuota | None)
         self._quota_cache: Optional[tuple] = None
         self._quota_lock = threading.Lock()
+        # 目录 inode -> 尚未列举完的分页状态（见 _DirectoryListing）
+        self._listings: Dict[int, _DirectoryListing] = {}
+        self._listings_lock = threading.Lock()
+        # 单次阻塞 I/O 的硬上限（秒，<=0 关闭）。见 _run_io 与 config 里的说明。
+        self._io_read_timeout = IO_READ_TIMEOUT_SEC
+        self._io_write_timeout = IO_WRITE_TIMEOUT_SEC
 
     # ------------------------------------------------------------------
-    # 写回在途同步
+    # 阻塞 I/O 的硬超时 / 写回在途同步
     # ------------------------------------------------------------------
+
+    async def _run_io(self, what: str, timeout: float, func, *args):
+        """在工作线程里跑一次阻塞 I/O，并给它一个墙钟上限。
+
+        ``abandon_on_cancel=True`` 是这里的关键：超时后 trio 立刻放手（工作线程
+        继续在后台跑完它自己的 requests 超时）。否则 trio 会先等工作线程返回，
+        ``fail_after`` 就等于没写，而且那个线程会一直占着工作线程配额，把后面
+        所有 FUSE 请求一起拖死——这正是「断线几次后整个挂载点没反应」的样子。
+
+        超时按 EIO 返回：内核不会替应用等，与其无限挂起，不如让 cat/cp 立刻
+        看到 Input/output error。
+        """
+        if timeout is None or timeout <= 0:
+            return await trio.to_thread.run_sync(func, *args)
+        try:
+            with trio.fail_after(timeout):
+                return await trio.to_thread.run_sync(
+                    func, *args, abandon_on_cancel=True
+                )
+        except trio.TooSlowError:
+            logger.error(
+                "%s 超过 %.0f 秒仍未返回，按 EIO 交给应用（底层请求已放弃等待）",
+                what, timeout,
+            )
+            raise pyfuse3.FUSEError(errno.EIO) from None
 
     async def _wait_inflight_commit(self, inode: int) -> None:
         event = self._commit_events.get(inode)
         if event is not None:
-            await trio.to_thread.run_sync(event.wait)
+            await self._run_io(
+                f"等待 inode={inode} 的写回完成", self._io_write_timeout, event.wait
+            )
 
     # ==================================================================
     # 属性转换
@@ -225,8 +291,122 @@ class MCloudFuseOps(pyfuse3.Operations):
                 dicts.append(item)
         return dicts
 
+    def _iter_directory_pages(self, file_id: str) -> Iterator[List[CloudItem]]:
+        """按页列举目录的迭代器（每次 ``next`` 一次网络请求）。
+
+        优先用 ``iter_directory``（真流式）；只有简单 ``list_directory`` 的老
+        wrapper 退化为「一页装下整个目录」，行为与旧版一致。
+        """
+        iter_pages = getattr(self.wrapper, "iter_directory", None)
+        if iter_pages is None:
+            return iter([self.wrapper.list_directory(file_id)])
+        return iter_pages(
+            file_id,
+            page_limit=READDIR_PAGE_SIZE,
+            first_page_limit=READDIR_FIRST_PAGE,
+        )
+
+    # ------------------------------------------------------------------
+    # 分页列举状态
+    # ------------------------------------------------------------------
+
+    def _get_or_create_listing_sync(self, inode: int) -> Optional[_DirectoryListing]:
+        """取该目录尚未列完的状态；目录已完整加载时返回 None。
+
+        不发起网络请求：``iter_directory`` 是生成器，真正的第一页请求要等
+        ``_fetch_listing_page_sync`` 里的 ``next()``。
+        """
+        entry = self.mapper.get_by_inode(inode)
+        if entry is None or not entry.is_dir:
+            raise pyfuse3.FUSEError(errno.ENOTDIR)
+        if self.tree.is_directory_loaded(inode):
+            return None
+        with self._listings_lock:
+            listing = self._listings.get(inode)
+            if listing is not None:
+                return listing
+            if self.tree.is_directory_loaded(inode):
+                return None
+            listing = _DirectoryListing(
+                parent_inode=inode,
+                pages=self._iter_directory_pages(entry.file_id),
+            )
+            self._listings[inode] = listing
+            self._prune_listings_locked()
+            return listing
+
+    def _prune_listings_locked(self) -> None:
+        """只保留最近若干份列举状态；被淘汰的只是「还没拉完」，不是错误。"""
+        limit = max(1, READDIR_MAX_ACTIVE_LISTINGS)
+        overflow = len(self._listings) - limit
+        if overflow <= 0:
+            return
+        stale = sorted(self._listings.items(), key=lambda item: item[1].started_at)[:overflow]
+        for inode, _listing in stale:
+            self._listings.pop(inode, None)
+
+    def _drop_listing(
+        self, inode: int, listing: Optional[_DirectoryListing] = None
+    ) -> None:
+        """丢掉列举状态；传入 listing 时只在它仍是当前状态时才丢。"""
+        with self._listings_lock:
+            current = self._listings.get(inode)
+            if current is not None and (listing is None or current is listing):
+                self._listings.pop(inode, None)
+
+    def _fetch_listing_page_sync(self, listing: _DirectoryListing) -> bool:
+        """[阻塞] 拉下一页并充填目录树。
+
+        返回 False 表示已经到结尾（或目录已不存在）；下一页由下一次 readdir
+        触发，而不是在这里一次拉完 —— 这正是首屏能立刻出现的原因。
+        """
+        with listing.lock:
+            if listing.done:
+                return False
+            parent = self.mapper.get_by_inode(listing.parent_inode)
+            if parent is None or not parent.is_dir:
+                listing.done = True
+                self._drop_listing(listing.parent_inode, listing)
+                return False
+            try:
+                page = next(listing.pages)
+            except StopIteration:
+                # 游标走到结尾，此时才做「对账清理」：没被任何一页确认的旧
+                # 子节点才会被移除。
+                self.tree.finalize_directory_listing(
+                    listing.parent_inode, listing.seen_inodes
+                )
+                listing.done = True
+                self._drop_listing(listing.parent_inode, listing)
+                return False
+            listing.pages_fetched += 1
+            self.tree.populate_listing_page(
+                listing.parent_inode,
+                self._cloud_items_to_dicts(page),
+                listing.seen_names,
+                listing.seen_inodes,
+            )
+            return True
+
+    async def _fetch_listing_page(self, listing: _DirectoryListing) -> bool:
+        """在事件循环里等一页（网络请求在工作线程）。"""
+        try:
+            return await trio.to_thread.run_sync(self._fetch_listing_page_sync, listing)
+        except pyfuse3.FUSEError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 统一映射为 errno
+            # 半途中止：丢弃状态，下次 readdir 从第一页重新拉并重新对账。
+            # 已回给内核的条目不受影响；失败本身要让调用方看到。
+            listing.done = True
+            self._drop_listing(listing.parent_inode, listing)
+            logger.error("列举目录失败 inode=%s: %s", listing.parent_inode, exc)
+            raise self._to_fuse_error(exc) from exc
+
     def _load_directory_sync(self, inode: int) -> list:
-        """[阻塞] 从云端拉取指定目录的子项并充填内存树。"""
+        """[阻塞] 把目录拉到游标结尾并返回完整子节点列表。
+
+        供 lookup / unlink / rename 这类需要「名字全集」的路径使用。
+        """
         entry = self.mapper.get_by_inode(inode)
         if entry is None or not entry.is_dir:
             raise pyfuse3.FUSEError(errno.ENOTDIR)
@@ -234,8 +414,10 @@ class MCloudFuseOps(pyfuse3.Operations):
         if self.tree.is_directory_loaded(inode):
             return self.tree.get_children(inode)
 
-        items = self.wrapper.list_directory(entry.file_id)
-        return self.tree.populate_directory(inode, self._cloud_items_to_dicts(items))
+        listing = self._get_or_create_listing_sync(inode)
+        while listing is not None and not listing.done:
+            self._fetch_listing_page_sync(listing)
+        return self.tree.get_children(inode)
 
     async def _load_directory(self, inode: int) -> list:
         """在线程中拉取目录，避免阻塞事件循环。"""
@@ -247,22 +429,63 @@ class MCloudFuseOps(pyfuse3.Operations):
             logger.error("列举目录失败 inode=%s: %s", inode, exc)
             raise self._to_fuse_error(exc) from exc
 
-    async def readdir(self, inode: int, start_id: int, token: pyfuse3.ReaddirToken) -> None:
-        """[FUSE System Call] 列举目录项 (ls)"""
-        children = self.meta_cache.get_readdir(inode)
-        if children is None:
-            children = await self._load_directory(inode)
-            self.meta_cache.put_readdir(inode, children)
+    def _reply_entries(
+        self, token: pyfuse3.ReaddirToken, children: list, start_id: int
+    ) -> "tuple[int, bool]":
+        """按 inode 升序把目录项写进内核缓冲区。
 
-        # children 已按 inode 升序、且目录内名字唯一：
-        # 用 inode 作为 next_id，start_id 之后严格递增，保证不重复、不遗漏。
+        返回 ``(回了多少条, 是否必须让出)``。第二个值覆盖两种「不能再写了」的
+        情况：内核缓冲区满（``readdir_reply`` 返回 False），或已经回满
+        ``READDIR_REPLY_LIMIT`` 条。此时调用方必须返回，等内核带新 offset 再来，
+        绝不能误判成「没有条目可回」而去拉下一页。
+
+        children 已按 inode 升序、且目录内名字唯一：用 inode 作 next_id，
+        start_id 之后严格递增，保证同一轮列举不重复、不遗漏。
+        """
+        replied = 0
         for entry in children:
             if entry.inode <= start_id:
                 continue
+            if replied >= READDIR_REPLY_LIMIT:
+                return replied, True
             if not pyfuse3.readdir_reply(
                 token, self._entry_name(entry), self._to_attrs(entry), entry.inode
             ):
-                break
+                return replied, True
+            replied += 1
+            start_id = entry.inode
+        return replied, False
+
+    async def readdir(
+        self, inode: int, start_id: int, token: pyfuse3.ReaddirToken
+    ) -> None:
+        """[FUSE System Call] 列举目录项 (ls)
+
+        增量策略：先把已经充填好的条目回给内核；没有可回的条目时才拉下一页。
+        一次回调最多拉一页，所以首屏只需要一页的时间（默认 100 条约 0.5 秒）。
+        返回的条目数少于内核缓冲区是合法的：内核会带着新的 offset 再来。
+        """
+        if self.tree.is_directory_loaded(inode):
+            self._reply_entries(token, self.tree.get_children(inode), start_id)
+            return
+
+        listing = self._get_or_create_listing_sync(inode)
+        if listing is None:
+            # 刚好被别的路径（lookup）拉完
+            self._reply_entries(token, self.tree.get_children(inode), start_id)
+            return
+
+        while True:
+            replied, stopped = self._reply_entries(
+                token, self.tree.get_children(inode), start_id
+            )
+            if stopped or replied or listing.done:
+                return
+            if not await self._fetch_listing_page(listing):
+                # 结尾可能由并发的 lookup 触发：再扫一遍，避免把刚充填进来的
+                # 条目当成 EOF 漏掉；确实没有新条目时这里是 0，内核收到 EOF。
+                self._reply_entries(token, self.tree.get_children(inode), start_id)
+                return
 
     async def opendir(self, inode: int, ctx=None) -> int:
         entry = self.mapper.get_by_inode(inode)
@@ -539,8 +762,13 @@ class MCloudFuseOps(pyfuse3.Operations):
         try:
             if writable:
                 key = self._new_write_key(inode)
-                buffer_path, size, base_file_id, base_updated_at = (
-                    await trio.to_thread.run_sync(self._open_write_sync, inode, flags, key)
+                buffer_path, size, base_file_id, base_updated_at = await self._run_io(
+                    f"准备写回暂存 inode={inode}",
+                    self._io_write_timeout,
+                    self._open_write_sync,
+                    inode,
+                    flags,
+                    key,
                 )
                 entry = self.mapper.get_by_inode(inode)
                 if entry is None:
@@ -557,8 +785,11 @@ class MCloudFuseOps(pyfuse3.Operations):
                     parent_inode=entry.parent_inode,
                 )
             else:
-                fd, pinned, lazy = await trio.to_thread.run_sync(
-                    self._open_read_handle_sync, inode
+                fd, pinned, lazy = await self._run_io(
+                    f"准备读句柄 inode={inode}",
+                    self._io_read_timeout,
+                    self._open_read_handle_sync,
+                    inode,
                 )
                 fh = self._alloc_read_fh()
                 if fd is not None:
@@ -602,7 +833,7 @@ class MCloudFuseOps(pyfuse3.Operations):
                 return handle.read(size)
 
         try:
-            return await trio.to_thread.run_sync(_read)
+            return await self._run_io("读取文件", self._io_read_timeout, _read)
         except pyfuse3.FUSEError:
             raise
         except OSError as exc:
@@ -630,7 +861,7 @@ class MCloudFuseOps(pyfuse3.Operations):
             state["dirty"] = True
 
         try:
-            await trio.to_thread.run_sync(_write)
+            await self._run_io("写入写回暂存", self._io_write_timeout, _write)
         except OSError as exc:
             raise self._to_fuse_error(exc) from exc
 
@@ -744,7 +975,11 @@ class MCloudFuseOps(pyfuse3.Operations):
 
                 self.data_cache.mark_write_uploading(key)
                 try:
-                    item = await trio.to_thread.run_sync(_upload)
+                    item = await self._run_io(
+                        f"上传写回文件 {file_name}",
+                        self._io_write_timeout,
+                        _upload,
+                    )
                 except Exception as exc:  # noqa: BLE001
                     self.data_cache.mark_write_pending(key, str(exc))
                     logger.error("写回上传失败 inode=%s: %s", inode, exc)
@@ -803,7 +1038,9 @@ class MCloudFuseOps(pyfuse3.Operations):
                         keep_local_for_read=UPLOAD_KEEP_CACHE,
                     )
 
-                await trio.to_thread.run_sync(_finalize)
+                await self._run_io(
+                    f"写回收尾 {file_name}", self._io_write_timeout, _finalize
+                )
         finally:
             if self._commit_events.get(inode) is event:
                 self._commit_events.pop(inode, None)

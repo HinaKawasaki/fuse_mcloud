@@ -393,6 +393,7 @@ def test_wizard_review_shows_share_state(tmp_path: Path):
     action = wizard.review()
     assert action == "edit"
     assert any("共享访问" in line and "allow_other" in line for line in screen.lines)
+    assert any("I/O 超时" in line for line in screen.lines)
 
 
 def test_ensure_share_line_mode_degrades_without_fuse_conf(tmp_path, monkeypatch, capsys):
@@ -459,3 +460,106 @@ def test_run_line_saves_config_without_network(tmp_path, monkeypatch, capsys):
     assert saved.mountpoint == str(tmp_path / "mnt")
     assert saved.cache_dir == str(tmp_path / "cache")
     assert "写入配置" in capsys.readouterr().out
+
+
+def test_apply_args_sets_io_timeouts(tmp_path: Path):
+    base = make_config(tmp_path)
+    args = setup_mod._parse_args(
+        ["--read-timeout", "30", "--write-timeout", "0"]
+    )
+    changed = setup_mod._apply_args(base, args)
+    assert changed.read_timeout == 30.0
+    assert changed.write_timeout == 0.0
+
+
+def test_apply_args_leaves_timeouts_alone_without_flags(tmp_path: Path):
+    base = make_config(tmp_path, read_timeout=45)
+    changed = setup_mod._apply_args(base, setup_mod._parse_args([]))
+    assert changed.read_timeout == 45
+
+
+# ------------------------------------------------- TUI 第 8 步：I/O 超时
+
+
+class _InputScreen(_ScriptedScreen):
+    """在菜单之外回放输入框答案（自定义超时用）。"""
+
+    def __init__(self, choices=(), answers=()):
+        super().__init__(choices)
+        self.answers = list(answers)
+        self.inputs = []
+
+    def input(self, **kwargs):
+        self.inputs.append(kwargs)
+        assert self.answers, "界面等待了一个没有排队的输入"
+        return self.answers.pop(0)
+
+
+def test_wizard_io_timeout_preset(tmp_path: Path):
+    screen = _ScriptedScreen([1])  # 宽松：读 180 / 写 1800
+    wizard = make_wizard(tmp_path, screen)
+    wizard.step_io_timeout()
+    assert wizard.plan.config.read_timeout == 180
+    assert wizard.plan.config.write_timeout == 1800
+
+
+def test_wizard_io_timeout_unlimited_preset(tmp_path: Path):
+    screen = _ScriptedScreen([3])  # 不限制
+    wizard = make_wizard(tmp_path, screen)
+    wizard.step_io_timeout()
+    assert wizard.plan.config.read_timeout == 0
+    assert wizard.plan.config.write_timeout == 0
+
+
+def test_wizard_io_timeout_custom(tmp_path: Path):
+    screen = _InputScreen([4], answers=["45", "0"])  # 自定义
+    wizard = make_wizard(tmp_path, screen)
+    wizard.step_io_timeout()
+    assert wizard.plan.config.read_timeout == 45
+    assert wizard.plan.config.write_timeout == 0
+    # 输入框的默认值应当是当前配置，回车即保持不变
+    assert [item["default"] for item in screen.inputs] == ["90", "600"]
+
+
+def test_validate_timeout_text():
+    assert setup_mod.validate_timeout("90") is None
+    assert setup_mod.validate_timeout("0") is None
+    assert setup_mod.validate_timeout("1.5") is None
+    assert setup_mod.validate_timeout("-1") is not None
+    assert setup_mod.validate_timeout("abc") is not None
+    assert setup_mod.validate_timeout("nan") is not None
+
+
+# --------------------------------------------------------------- WebUI 入口
+
+
+def test_ui_flags_default_to_auto_and_loopback():
+    args = setup_mod._parse_args([])
+    assert args.ui == "auto"
+    assert args.webui_host == "127.0.0.1"
+    assert args.webui_port == 0
+    assert args.webui_ttl == 60.0
+
+
+def test_choose_ui_accepts_lan(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "3")
+    assert setup_mod._choose_ui() == "web-lan"
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "2")
+    assert setup_mod._choose_ui() == "web"
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "")
+    assert setup_mod._choose_ui() == "tui"
+
+
+def test_web_validate_rejects_cache_inside_mountpoint(tmp_path: Path):
+    config = make_config(
+        tmp_path,
+        mountpoint=str(tmp_path / "mnt"),
+        cache_dir=str(tmp_path / "mnt" / "cache"),
+    )
+    assert setup_mod._validate_web_config(config) is not None
+    ok = make_config(
+        tmp_path,
+        mountpoint=str(tmp_path / "mnt"),
+        cache_dir=str(tmp_path / "cache"),
+    )
+    assert setup_mod._validate_web_config(ok) is None

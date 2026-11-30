@@ -171,3 +171,47 @@ def test_old_config_without_allow_other_defaults_off(tmp_path: Path):
     )
     loaded = userconfig.load(path)
     assert loaded is not None and loaded.allow_other is False
+
+
+def test_timeout_roundtrip_and_env(tmp_path: Path):
+    """超时要能从 config.json 持久化，并映射成 config.py 读的环境变量。"""
+    config = make_config(tmp_path, read_timeout=30, write_timeout=1200)
+    path = tmp_path / "config.json"
+    userconfig.save(config, path)
+
+    loaded = userconfig.load(path)
+    assert loaded.read_timeout == 30.0
+    assert loaded.write_timeout == 1200.0
+    assert loaded.env()["MCLOUD_READ_TIMEOUT"] == "30"
+    assert loaded.env()["MCLOUD_WRITE_TIMEOUT"] == "1200"
+
+
+def test_timeout_defaults_match_config_module():
+    """两处默认值必须一致：userconfig 在 config 之前导入，没法互相引用。"""
+    from mcloud_fuse import config as cfg
+
+    defaults = UserConfig()
+    assert defaults.read_timeout == cfg.IO_READ_TIMEOUT_SEC
+    assert defaults.write_timeout == cfg.IO_WRITE_TIMEOUT_SEC
+
+
+def test_invalid_timeout_is_rejected(tmp_path: Path):
+    with pytest.raises(ConfigError, match="read_timeout"):
+        make_config(tmp_path, read_timeout=-1)
+    with pytest.raises(ConfigError, match="write_timeout"):
+        make_config(tmp_path, write_timeout="600")
+    # bool 是 int 的子类：true 不能被当成 1 秒
+    with pytest.raises(ConfigError, match="read_timeout"):
+        make_config(tmp_path, read_timeout=True)
+
+
+def test_old_config_without_timeout_uses_defaults(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"mountpoint": str(tmp_path / "mnt"), "cache_dir": str(tmp_path / "c")}),
+        encoding="utf-8",
+    )
+    loaded = userconfig.load(path)
+    assert loaded is not None
+    assert loaded.read_timeout == UserConfig().read_timeout
+    assert loaded.write_timeout == UserConfig().write_timeout

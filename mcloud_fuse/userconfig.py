@@ -74,6 +74,22 @@ def _absolute(value: str) -> str:
     return os.path.abspath(expanded)
 
 
+def _timeout_value(name: str, value: Any) -> float:
+    """校验一个 I/O 超时（秒）：非负数字，0 表示关闭。
+
+    注意 ``bool`` 是 ``int`` 的子类：``"read_timeout": true`` 会被当成 1 秒，
+    必须在数字判断之前排掉，否则用户一个笔误就把读超时设成 1 秒。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{name} 必须是数字（秒；0 = 关闭），收到 {value!r}")
+    number = float(value)
+    if number != number:  # NaN
+        raise ConfigError(f"{name} 不能是 NaN")
+    if number < 0:
+        raise ConfigError(f"{name} 不能为负数（0 表示关闭），收到 {number!r}")
+    return number
+
+
 @dataclass(frozen=True)
 class UserConfig:
     """一次安装的固定参数。"""
@@ -87,6 +103,11 @@ class UserConfig:
     # 其他本地用户只读访问挂载点（FUSE allow_other，需要 /etc/fuse.conf 的
     # user_allow_other）。默认关闭：一条命令就能装好，不必碰 root 的文件。
     allow_other: bool = False
+    # 单次 FUSE 读/写的硬超时（秒）：超时后按 EIO 返回，而不是让 cat/cp 永远等。
+    # 0 = 关闭（退回「底层请求自己超时」）。链路差就调大，网络好就调小。
+    # 默认值与 config.py 的 IO_READ_TIMEOUT_SEC / IO_WRITE_TIMEOUT_SEC 保持一致。
+    read_timeout: float = 90.0
+    write_timeout: float = 600.0
     version: int = CONFIG_VERSION
 
     def __post_init__(self) -> None:
@@ -101,6 +122,12 @@ class UserConfig:
         object.__setattr__(self, "rm_mode", str(self.rm_mode).strip().lower())
         object.__setattr__(self, "conflict", str(self.conflict).strip().lower())
         object.__setattr__(self, "allow_other", bool(self.allow_other))
+        object.__setattr__(
+            self, "read_timeout", _timeout_value("read_timeout", self.read_timeout)
+        )
+        object.__setattr__(
+            self, "write_timeout", _timeout_value("write_timeout", self.write_timeout)
+        )
         if self.rm_mode not in _RM_MODES:
             raise ConfigError(f"rm_mode 必须是 {_RM_MODES} 之一，收到 {self.rm_mode!r}")
         if self.conflict not in _CONFLICT_MODES:
@@ -140,6 +167,8 @@ class UserConfig:
             "MCLOUD_RM_MODE": self.rm_mode,
             "MCLOUD_CONFLICT": self.conflict,
             "MCLOUD_ALLOW_OTHER": "1" if self.allow_other else "0",
+            "MCLOUD_READ_TIMEOUT": f"{self.read_timeout:g}",
+            "MCLOUD_WRITE_TIMEOUT": f"{self.write_timeout:g}",
             "MCLOUD_WEB_TOKEN_FILE": str(default_token_path()),
         }
 

@@ -23,8 +23,11 @@ class CacheEntry:
 
 class MetaCache:
     """
-    内存级元数据与目录列举 TTL 缓存器
-    提供针对 getattr (InodeEntry) 和 readdir (child inodes/entries) 的秒级内存响应
+    内存级元数据 TTL 缓存器
+
+    ``getattr`` 走这里的 inode 属性缓存；``readdir`` 的目录视图现在由
+    ``DirectoryTree`` 的「已加载」标记 + 分页列举状态维护（大目录分片返回），
+    目录列表缓存接口保留给测试与兼容调用。
     """
 
     def __init__(self, ttl: float = META_CACHE_TTL, max_entries: Optional[int] = None):

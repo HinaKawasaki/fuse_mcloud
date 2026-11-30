@@ -30,7 +30,7 @@ from mcloud_fuse.client.web139 import (
 )
 from mcloud_fuse.userconfig import UserConfig
 
-STEP_TOTAL = 8
+STEP_TOTAL = 9
 
 TOKEN_INSTRUCTIONS = (
     "请先在浏览器里拿到 token：",
@@ -160,6 +160,17 @@ def validate_root(value: str) -> Optional[str]:
 
 def _absolute(value: str) -> str:
     return os.path.abspath(os.path.expanduser(value.strip()))
+
+
+def validate_timeout(text: str) -> Optional[str]:
+    """校验向导里手填的超时秒数：非负数字，0 表示不限制。"""
+    try:
+        value = float(str(text).strip())
+    except (TypeError, ValueError):
+        return "必须是非负数字（秒），例如 90；0 表示不限制"
+    if value != value or value < 0:  # NaN / 负数
+        return "必须是非负数字（秒），0 表示不限制"
+    return None
 
 
 # --------------------------------------------------------------- 计划与执行
@@ -301,10 +312,12 @@ def _prompt_value(
             raise SystemExit(message)
 
 
-def run_line(plan: SetupPlan, args: argparse.Namespace) -> int:
-    cfg = plan.config
-    print("\nmcloud-fuse 首次设置（行模式）\n" + "=" * 40)
+def _acquire_token(plan: SetupPlan, args: argparse.Namespace) -> Optional[int]:
+    """确保 ``plan`` 里有可用令牌：成功返回 None，失败返回进程退出码。
 
+    TUI、行模式、WebUI 三条路径共用：WebUI 只负责设置项，令牌始终在终端里
+    粘贴（或 ``--token-stdin`` 管道进来），不经过那个临时 HTTP 页面。
+    """
     if plan.existing_token is not None:
         print(f"token：{tokens.describe(plan.existing_token)}")
     else:
@@ -345,6 +358,16 @@ def run_line(plan: SetupPlan, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
+    return None
+
+
+def run_line(plan: SetupPlan, args: argparse.Namespace) -> int:
+    cfg = plan.config
+    print("\nmcloud-fuse 首次设置（行模式）\n" + "=" * 40)
+
+    rc = _acquire_token(plan, args)
+    if rc is not None:
+        return rc
 
     if not args.yes:
         mountpoint = _prompt_value("挂载点", cfg.mountpoint, validate_mountpoint, args.yes)
@@ -372,6 +395,18 @@ def run_line(plan: SetupPlan, args: argparse.Namespace) -> int:
             lambda value: None if value in ("copy", "error") else "只能是 copy 或 error",
             args.yes,
         )
+        read_timeout = _prompt_value(
+            "读超时秒数（0 = 不限制）",
+            f"{cfg.read_timeout:g}",
+            validate_timeout,
+            args.yes,
+        )
+        write_timeout = _prompt_value(
+            "写/关闭超时秒数（0 = 不限制）",
+            f"{cfg.write_timeout:g}",
+            validate_timeout,
+            args.yes,
+        )
         cfg = cfg.with_changes(
             mountpoint=_absolute(mountpoint),
             root=root,
@@ -379,6 +414,8 @@ def run_line(plan: SetupPlan, args: argparse.Namespace) -> int:
             rm_mode=rm_mode,
             conflict=conflict,
             allow_other=share,
+            read_timeout=float(read_timeout),
+            write_timeout=float(write_timeout),
         )
         if service.available() and not args.no_service:
             cfg = cfg.with_changes(
@@ -422,6 +459,7 @@ class _Wizard:
             self.step_cache,
             self.step_rm_mode,
             self.step_conflict,
+            self.step_io_timeout,
             self.step_service,
         ]
         index = 0
@@ -850,18 +888,75 @@ class _Wizard:
             conflict="copy" if choice == 0 else "error"
         )
 
+    #: I/O 超时预设：(标题, 说明, (读秒, 写秒))；第三项为 None 表示自定义。
+    _IO_PRESETS = (
+        ("默认：读 90s / 写 600s", "读略大于 60s 的分片超时，绝大多数网络够用", (90.0, 600.0)),
+        ("宽松：读 180s / 写 1800s", "链路差、跨运营商或经常慢速：宁可多等也别误杀", (180.0, 1800.0)),
+        ("激进：读 30s / 写 300s", "本机网络很好，想尽快暴露卡住的问题", (30.0, 300.0)),
+        ("不限制", "退回旧行为：一直等底层请求自己超时（可能永久卡住）", (0.0, 0.0)),
+        ("自定义…", "分别输入读和写的秒数；0 表示不限制", None),
+    )
+
+    def step_io_timeout(self) -> None:
+        """第 8 步：单次读/写的硬超时。
+
+        断线后半开的 TCP 可能很久都不回包，FUSE 这一侧内核只会一直等，
+        表现为 cat/cp 卡死且不报错。超时后按 EIO 返回，让应用看到失败。
+        """
+        cfg = self.plan.config
+        presets = self._IO_PRESETS
+        current = (cfg.read_timeout, cfg.write_timeout)
+        selected = len(presets) - 1  # 不在预设里就是自定义
+        for index, (_label, _detail, values) in enumerate(presets):
+            if values is not None and values == current:
+                selected = index
+                break
+        choice = self.screen.menu(
+            step=8,
+            total=STEP_TOTAL,
+            title="I/O 超时",
+            subtitle=(
+                "网络闪断后不让 cat/cp 无限挂起；超时按 EIO（输入/输出错误）返回。"
+                "写超时不会丢数据，仍会留在待传列表里。"
+            ),
+            items=[(label, detail) for label, detail, _values in presets],
+            selected=selected,
+        )
+        values = presets[choice][2]
+        if values is None:
+            read_text = self.screen.input(
+                step=8,
+                total=STEP_TOTAL,
+                title="读超时",
+                subtitle="单次 open/read 的上限；0 表示不限制。",
+                default=f"{cfg.read_timeout:g}",
+                validator=validate_timeout,
+            )
+            write_text = self.screen.input(
+                step=8,
+                total=STEP_TOTAL,
+                title="写 / 关闭超时",
+                subtitle="单次 write/flush/close 的上限；0 表示不限制。",
+                default=f"{cfg.write_timeout:g}",
+                validator=validate_timeout,
+            )
+            values = (float(read_text), float(write_text))
+        self.plan.config = cfg.with_changes(
+            read_timeout=values[0], write_timeout=values[1]
+        )
+
     def step_service(self) -> None:
         if not service.available():
             self.plan.config = self.plan.config.with_changes(install_service=False)
             self.screen.message(
-                step=8,
+                step=9,
                 total=STEP_TOTAL,
                 title="启动方式",
                 lines=["当前环境没有 systemd（或 systemctl），将只保存配置。", "", "之后可手动运行 `mcloud-fuse` 挂载。"],
             )
             return
         choice = self.screen.menu(
-            step=8,
+            step=9,
             total=STEP_TOTAL,
             title="启动方式",
             subtitle="systemd --user 服务会在登录后自动挂载，不需要 root；挂载点在第 2 步已经建好。",
@@ -892,6 +987,7 @@ class _Wizard:
             f"缓存目录  {cfg.cache_dir}",
             f"删除方式  {'永久删除' if cfg.rm_mode == 'delete' else '移入回收站'}",
             f"冲突策略  {'保留冲突副本' if cfg.conflict == 'copy' else '报错（ESTALE）'}",
+            f"I/O 超时  读 {_describe_timeout(cfg.read_timeout)} / 写 {_describe_timeout(cfg.write_timeout)}",
             f"令牌      {token_text}",
             f"自动续期  {auto_line}",
             f"启动方式  {'systemd 用户服务' if cfg.install_service else '仅保存配置，手动挂载'}",
@@ -969,7 +1065,10 @@ def _run_tui(screen: tui.Screen, plan: SetupPlan, force_token: bool) -> Tuple[Se
 def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="mcloud-fuse setup",
-        description="首次设置向导：导入 token、写配置、可选安装 systemd 用户服务",
+        description=(
+            "首次设置向导：导入 token、写配置、可选安装 systemd 用户服务；"
+            "也可以用 --ui web 走一次性网页（不常驻，链接 60 秒内有效）"
+        ),
     )
     parser.add_argument("--mountpoint", help="挂载点（默认 ~/mnt/mcloud）")
     parser.add_argument("--root", help="云盘路径（如 /Photos/2026）或旧版 fileId；默认 /")
@@ -988,6 +1087,39 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
         dest="allow_other",
         action="store_false",
         help="只允许当前用户访问（默认）",
+    )
+    parser.add_argument(
+        "--read-timeout",
+        type=float,
+        help="单次读的硬超时（秒），超时按 EIO 返回；0 = 关闭（默认 90）",
+    )
+    parser.add_argument(
+        "--write-timeout",
+        type=float,
+        help="单次写/close 的硬超时（秒），超时按 EIO 返回；0 = 关闭（默认 600）",
+    )
+    parser.add_argument(
+        "--ui",
+        choices=("auto", "tui", "web"),
+        default="auto",
+        help="设置界面：auto=交互时先问（默认），tui=终端向导，web=一次性设置页",
+    )
+    parser.add_argument(
+        "--webui-host",
+        default="127.0.0.1",
+        help="设置页监听地址；默认只监听本机，填 0.0.0.0 才允许局域网访问",
+    )
+    parser.add_argument(
+        "--webui-port",
+        type=int,
+        default=0,
+        help="设置页端口；默认 0 = 由内核分配，链接里会带着实际端口",
+    )
+    parser.add_argument(
+        "--webui-ttl",
+        type=float,
+        default=60.0,
+        help="设置页链接的有效期（秒，默认 60）；过期后需重新运行 setup",
     )
     parser.add_argument("--no-service", action="store_true", help="不安装 systemd 用户服务")
     parser.add_argument("--no-check-api", action="store_true", help="跳过账号连通性检查")
@@ -1019,11 +1151,90 @@ def _apply_args(base: UserConfig, args: argparse.Namespace) -> UserConfig:
         changes["rm_mode"] = args.rm_mode
     if args.conflict:
         changes["conflict"] = args.conflict
+    if args.read_timeout is not None:
+        changes["read_timeout"] = args.read_timeout
+    if args.write_timeout is not None:
+        changes["write_timeout"] = args.write_timeout
     if args.no_service:
         changes["install_service"] = False
     if args.allow_other is not None:
         changes["allow_other"] = args.allow_other
     return base.with_changes(**changes) if changes else base
+
+
+def _describe_timeout(value: float) -> str:
+    """0 在配置里表示「关闭超时」，摘要里要说清楚，别让人以为设成了 0 秒。"""
+    return "不限制" if value <= 0 else f"{value:g}s"
+
+
+def _validate_web_config(config: UserConfig) -> Optional[str]:
+    """WebUI 保存前的额外校验：缓存目录与挂载点不能互相包含。"""
+    return validate_cache(config.cache_dir, config.mountpoint)
+
+
+def _choose_ui() -> str:
+    """交互地问一次用 TUI 还是 WebUI；返回 tui / web / web-lan。"""
+    print()
+    print("用哪种界面完成设置？")
+    print("  1) 终端向导（TUI，方向键操作，本机直接可用）")
+    print("  2) 浏览器 · 仅本机（一次性链接，60 秒内有效）")
+    print("  3) 浏览器 · 局域网（从别的机器/手机打开；同网段拿到链接即可改设置）")
+    try:
+        answer = input("选择 [1]: ").strip().lower()
+    except EOFError:
+        return "tui"
+    if answer in ("2", "web", "浏览器"):
+        return "web"
+    if answer in ("3", "lan", "局域网"):
+        return "web-lan"
+    return "tui"
+
+
+def _run_web(plan: SetupPlan, args: argparse.Namespace) -> int:
+    """走一次性 Web 设置页：保存配置 → 终端补令牌 → 执行剩余步骤。"""
+    from mcloud_fuse import webui
+
+    try:
+        result = webui.run_setup_page(
+            plan.config,
+            host=args.webui_host,
+            port=args.webui_port,
+            link_ttl=args.webui_ttl,
+            validate=_validate_web_config,
+        )
+    except OSError as exc:
+        print(f"❌ 无法启动设置页（{args.webui_host}:{args.webui_port}）：{exc}", file=sys.stderr)
+        print("   可以改用终端向导：mcloud-fuse setup", file=sys.stderr)
+        return 1
+
+    if result.reason == "cancelled":
+        print("已取消，未做任何修改。")
+        return 130
+    if not result.saved or result.config is None:
+        if result.reason == "expired":
+            print("❌ 链接已过期（默认 60 秒），配置未改动。重新运行 mcloud-fuse setup 即可。")
+        else:
+            print("❌ 等待超时，配置未改动。重新运行 mcloud-fuse setup 即可。")
+        return 1
+
+    plan.config = result.config
+    print(f"✅ 配置已写入：{userconfig.config_path()}")
+    print()
+
+    rc = _acquire_token(plan, args)
+    if rc is not None:
+        return rc
+
+    plan.config = plan.config.with_changes(
+        allow_other=ensure_share(
+            plan.config.mountpoint, plan.config.allow_other, args.yes
+        )
+    )
+    results = execute(
+        plan, lambda name, index, total: print(f"→ [{index + 1}/{total}] {name} ...")
+    )
+    _print_summary(plan, results)
+    return 0 if not any(item.fatal for item in results) else 1
 
 
 def _print_summary(plan: SetupPlan, results: Sequence[StepResult]) -> None:
@@ -1035,6 +1246,11 @@ def _print_summary(plan: SetupPlan, results: Sequence[StepResult]) -> None:
     print(f"配置：{userconfig.config_path()}")
     print(f"挂载点：{plan.config.mountpoint}")
     print(f"共享访问：{mountopts.describe_share(plan.config.allow_other)}")
+    print(
+        "I/O 超时：读 "
+        f"{_describe_timeout(plan.config.read_timeout)}，写 "
+        f"{_describe_timeout(plan.config.write_timeout)}"
+    )
     if plan.config.install_service:
         print("查看状态：mcloud-fuse status")
     else:
@@ -1073,12 +1289,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             plan.new_token_basic = token.to_basic()
             plan.existing_token = token
 
-    use_tui = (
-        not args.no_tui
-        and not args.yes
-        and sys.stdin.isatty()
-        and sys.stdout.isatty()
-    )
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    use_tui = not args.no_tui and not args.yes and interactive
+
+    ui = args.ui
+    if ui == "auto":
+        # 非交互（--yes / 管道）不问：保持原来的行模式，免得脚本被菜单卡住。
+        ui = "tui" if not use_tui else _choose_ui()
+    if ui == "web-lan":
+        args.webui_host = "0.0.0.0"
+        ui = "web"
+    if ui == "web":
+        return _run_web(plan, args)
     if not use_tui:
         return run_line(plan, args)
 

@@ -40,10 +40,22 @@ RESCUE_MIN_FREE_MB = int(os.getenv("MCLOUD_RESCUE_MIN_FREE_MB", "256"))
 STOP_EXTEND_MAX_SEC = float(os.getenv("MCLOUD_STOP_EXTEND_MAX_SEC", "30"))
 
 # ==================== 2. 元数据与 TTL 策略 ====================
-META_CACHE_TTL = 60        # getattr / readdir 元数据缓存有效时间 (秒)
-# 元数据缓存最多保留多少条（inode 属性 / 目录列表各一份），防止浏览大目录时内存无限涨
+META_CACHE_TTL = 60        # getattr 元数据缓存有效时间 (秒)
+# 元数据缓存最多保留多少条（inode 属性），防止浏览大目录时内存无限涨
 META_CACHE_MAX_ENTRIES = int(os.getenv("MCLOUD_META_CACHE_ENTRIES", "4096"))
 QUOTA_CACHE_TTL = float(os.getenv("MCLOUD_QUOTA_TTL", "60"))  # statfs 配额缓存（秒）
+
+# ==================== 2.1 目录分片列举 ====================
+# 云端 /file/list 是游标分页，1.2 万项目录要 50 秒才能拉完。readdir 现在拉一页、
+# 回一页：第一页故意取小（约 0.5 秒），让刚打开目录的用户先看到内容；后续用大页
+# 减少请求数。服务端单页上限 1000，实测 500 最稳。
+READDIR_FIRST_PAGE = int(os.getenv("MCLOUD_READDIR_FIRST_PAGE", "100"))
+READDIR_PAGE_SIZE = int(os.getenv("MCLOUD_READDIR_PAGE_SIZE", "500"))
+# 单次 readdir 最多回多少条：即使内核缓冲区还装得下，也先让出事件循环，
+# 避免一次回调长时间占住 trio，其他 FUSE 请求要排队。
+READDIR_REPLY_LIMIT = int(os.getenv("MCLOUD_READDIR_REPLY_LIMIT", "500"))
+# 同时保留多少个「列到一半」的目录状态；超出按开始时间丢弃（只丢进度，不影响正确性）
+READDIR_MAX_ACTIVE_LISTINGS = int(os.getenv("MCLOUD_READDIR_MAX_LISTINGS", "64"))
 
 # ==================== 3. 遗留内部目录 ====================
 # 旧版本写入的 .TrashBin / .MCloudHydrate 仍然隐藏，避免历史残留出现在
@@ -78,6 +90,20 @@ EAGER_DOWNLOAD_LIMIT_BYTES = int(
 RANGE_CHUNK_BYTES = int(os.getenv("MCLOUD_RANGE_CHUNK", str(4 * 1024 * 1024)))
 # 单个分片请求的超时（与 SDK 的整文件下载超时分开：分片更小、应当更快返回）
 RANGE_TIMEOUT_SEC = float(os.getenv("MCLOUD_RANGE_TIMEOUT", "60"))
+
+# ==================== 6.1 FUSE I/O 硬超时 ====================
+# 一次 open/read/write/flush 里任何阻塞 I/O 的墙钟上限（秒）。
+# 为什么需要它：网络闪断后 TCP 可能是半开的——没有 RST，也没有数据，底层
+# socket 要等很久才超时；而 FUSE 这一侧内核只会一直等应答，不会自己放弃。
+# 表现就是 cat / cp 卡死、且什么都不报。超时后一律按 EIO 返回，让应用立刻
+# 看到「读/写失败」，而不是永远挂着。
+# - 读默认 90s：要略大于单分片 60s，避免正常慢速下载被误杀；
+# - 写默认 600s：整文件上传可能很大，先对齐分片 PUT 的 600s 上限；
+#   大文件上传被误杀时按需调大，设 <=0 关闭（退回「一直等」）。
+# 长期修改建议写进 ~/.config/mcloud-fuse/config.json 的 read_timeout /
+# write_timeout（向导或 mcloud-fuse setup --read-timeout），下面只是兜底默认值。
+IO_READ_TIMEOUT_SEC = float(os.getenv("MCLOUD_READ_TIMEOUT", "90"))
+IO_WRITE_TIMEOUT_SEC = float(os.getenv("MCLOUD_WRITE_TIMEOUT", "600"))
 
 # ==================== 7. yun.139.com Web API ====================
 # 使用前提是显式导入 token（scripts/import_web_token.py）；没有 token 时

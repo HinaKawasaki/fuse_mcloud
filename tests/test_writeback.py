@@ -332,3 +332,41 @@ def test_api_status_maps_to_real_errno():
     assert MCloudFuseOps._to_fuse_error(MCloudAuthException("expired")).errno == errno.EACCES
     # 没有任何结构化信息时仍退回 EIO，不会假装成功
     assert MCloudFuseOps._to_fuse_error(MCloudAPIException("未知")).errno == errno.EIO
+
+
+def test_write_times_out_as_eio_instead_of_hanging(env, monkeypatch):
+    """上传卡死时 close/flush 必须按 EIO 返回，而且写回日志要留下 pending。
+
+    断线后 TCP 可能半开：既没有 RST 也没有数据，requests 的分片超时之前
+    调用方会一直挂着。硬超时把工作线程放弃掉（不占 trio 配额），应用立刻
+    看到失败；日志停在 pending，下次挂载仍可补传，不是静默丢弃。
+    """
+    import threading
+    import time
+
+    import pyfuse3
+
+    ops, cloud, mapper, _ = env
+    gate = threading.Event()
+
+    def _hang(*_args, **_kwargs):
+        gate.wait(10)
+        return None
+
+    monkeypatch.setattr(cloud, "upload_file", _hang)
+    ops._io_write_timeout = 0.2
+
+    fi, _attrs = trio.run(
+        ops.create, 1, b"slow.txt", 0o644, os.O_WRONLY | os.O_CREAT, None
+    )
+    trio.run(ops.write, fi.fh, 0, b"data")
+
+    started = time.monotonic()
+    with pytest.raises(pyfuse3.FUSEError) as excinfo:
+        trio.run(ops.flush, fi.fh)
+    elapsed = time.monotonic() - started
+
+    assert excinfo.value.errno == errno.EIO
+    assert elapsed < 5, f"超时没有生效：flush 花了 {elapsed:.1f}s"
+    assert ops.data_cache.pending_uploads(), "超时的写回应留在 pending，而不是被丢弃"
+    gate.set()

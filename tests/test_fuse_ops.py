@@ -1,6 +1,7 @@
 """MCloudFuseOps 基础回调 smoke test（getattr / lookup / readdir / 读句柄）。"""
 import os
 import sys
+import threading
 from pathlib import Path
 
 import trio
@@ -31,6 +32,9 @@ class DummyWrapper:
         if dir_file_id == "fid_doc":
             return [CloudItem("fid_test", "test.txt", False, 128, "", dir_file_id)]
         return []
+
+    def iter_directory(self, dir_file_id, **kwargs):
+        yield self.list_directory(dir_file_id)
 
 
 class DownloadingWrapper(DummyWrapper):
@@ -263,3 +267,54 @@ def test_conflict_maps_to_estale():
 
     err = build_ops()._to_fuse_error(MCloudConflictError("conflict"))
     assert err.errno == errno.ESTALE
+
+
+class HangingRangeWrapper(RangeDownloadingWrapper):
+    """download_range 永远不返回：模拟网络闪断后的半开 TCP（没有 RST、没有数据）。"""
+
+    def __init__(self, contents):
+        super().__init__(contents)
+        self.release = threading.Event()
+
+    def download_range(self, *args, **kwargs):
+        # 有界等待：探针被放弃后线程仍在后台，别让它拖住 pytest 退出。
+        self.release.wait(10)
+        return 0
+
+
+def test_read_times_out_as_eio_instead_of_hanging(tmp_path):
+    """网络卡死时 read() 必须按 EIO 返回，而不是让内核无限等待。
+
+    FUSE 这一侧没有超时：底层 socket 半开时 trio 会一直等工作线程，
+    ``cat`` 就永远卡在 D 状态、什么都不报。有了硬超时后工作线程被放弃
+    （不再占用 trio 配额），应用立刻看到 Input/output error。
+    """
+    import errno
+    import time
+
+    import pyfuse3
+    import pytest
+
+    wrapper = HangingRangeWrapper({"fid_test": b"x" * 128})
+    cache = DataCache(
+        client_wrapper=wrapper,
+        cache_dir=tmp_path / "cache",
+        write_back_dir=tmp_path / "wb",
+        max_size_mb=64,
+        eager_download_limit_bytes=1,  # 128 字节也走按需读
+    )
+    ops = build_ops(data_cache=cache, wrapper=wrapper)
+    ops._io_read_timeout = 0.2
+
+    doc_attr = trio.run(ops.lookup, 1, b"doc")
+    file_attr = trio.run(ops.lookup, doc_attr.st_ino, b"test.txt")
+    finfo = trio.run(ops.open, file_attr.st_ino, os.O_RDONLY)
+
+    started = time.monotonic()
+    with pytest.raises(pyfuse3.FUSEError) as excinfo:
+        trio.run(ops.read, finfo.fh, 0, 16)
+    elapsed = time.monotonic() - started
+
+    assert excinfo.value.errno == errno.EIO
+    assert elapsed < 5, f"超时没有生效：read 花了 {elapsed:.1f}s"
+    wrapper.release.set()

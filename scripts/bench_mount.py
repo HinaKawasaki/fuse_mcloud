@@ -57,6 +57,14 @@ def list_dir_limited(path: Path, cap: int) -> Tuple[int, bool]:
     return count, False
 
 
+def time_to_first_entry(path: Path) -> float:
+    """首屏延迟：从开始列举到拿到第一条目录项（增量 readdir 的核心指标）。"""
+    start = time.perf_counter()
+    with os.scandir(path) as iterator:
+        next(iterator, None)
+    return time.perf_counter() - start
+
+
 def make_payload(path: Path, size: int, chunk: int = 4 * MiB) -> Tuple[float, float]:
     """写入 size 字节，返回 (write 秒, fsync 秒)。数据用可重复的块，避免占内存。"""
     written = 0
@@ -121,6 +129,8 @@ def bench_metadata(
     result["bench_list"] = {"entries": list_dir(bench), "seconds": seconds}
 
     if large_dir is not None:
+        # 先量首屏：拿到第一条就关掉 scandir，分页状态会留给下面的完整列举复用
+        first_seconds = time_to_first_entry(large_dir)
         start = time.perf_counter()
         count, capped = list_dir_limited(large_dir, cap)
         seconds = time.perf_counter() - start
@@ -128,6 +138,7 @@ def bench_metadata(
             "path": str(large_dir),
             "entries": count,
             "seconds": seconds,
+            "first_entry_seconds": first_seconds,
             "capped": capped,
             "cold": True,
         }
@@ -135,6 +146,7 @@ def bench_metadata(
         large = find_large_dir(root, cap=cap)
         if large:
             path, count = large
+            first_seconds = time_to_first_entry(path)
             start = time.perf_counter()
             count, capped = list_dir_limited(path, cap)
             seconds = time.perf_counter() - start
@@ -142,6 +154,7 @@ def bench_metadata(
                 "path": str(path),
                 "entries": count,
                 "seconds": seconds,
+                "first_entry_seconds": first_seconds,
                 "capped": capped,
                 "cold": False,
             }
@@ -271,6 +284,13 @@ def render_markdown(result: Dict) -> str:
         if key in meta:
             item = meta[key]
             lines.append(f"| {label} | {item['entries'] if 'entries' in item else item['count']} | {item['seconds']:.3f}s |")
+    large = meta.get("large_list")
+    if large and "first_entry_seconds" in large:
+        lines += [
+            "",
+            f"大目录首屏（拿到第一条）：{large['first_entry_seconds']:.3f}s；"
+            f"完整列举：{large['seconds']:.3f}s。",
+        ]
     lines += [
         "",
         "## 写 / 读",

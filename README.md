@@ -49,7 +49,7 @@ mcloud-fuse
 ## 首次设置向导
 
 ```
-┌ mcloud-fuse 首次设置 ───────────────────────────── 步骤 2/8 ┐
+┌ mcloud-fuse 首次设置 ───────────────────────────── 步骤 2/9 ┐
 │                                                              │
 │  访问令牌                                                    │
 │  令牌等同于账号访问权，只保存在本机 0600 文件里。            │
@@ -72,7 +72,41 @@ mcloud-fuse
 | 5 | 缓存目录：读缓存与写回暂存 | `/tmp/cmcloud-fuse` |
 | 6 | 删除方式：永久删除 / 移入回收站 | 永久删除 |
 | 7 | 覆盖写冲突：另存副本 / 报错 | 另存副本 |
-| 8 | 启动方式：systemd 用户服务 / 仅保存配置 | 安装服务 |
+| 8 | I/O 超时：读 / 写的硬上限（秒，`0` = 不限制） | 90 / 600 |
+| 9 | 启动方式：systemd 用户服务 / 仅保存配置 | 安装服务 |
+
+### 设置界面：终端向导，或者一次性 Web 页
+
+交互运行 `mcloud-fuse setup` 时会先问一句用哪种界面（也可以用 `--ui` 直接指定）：
+
+```bash
+mcloud-fuse setup                      # 交互时先问：TUI / 本机 WebUI / 局域网 WebUI
+mcloud-fuse setup --ui tui             # 全屏终端向导（默认行为）
+mcloud-fuse setup --ui web             # 一次性设置页，只监听 127.0.0.1
+mcloud-fuse setup --ui web --webui-host 0.0.0.0   # NAS/无桌面机器：局域网访问
+```
+
+选 WebUI 时终端会打印一个链接，例如：
+
+```text
+  设置页已启动（60 秒内有效，用完即止）：
+    http://127.0.0.1:42859/?token=Olfdny-rcIsNfMMhJLfavxCfeOqoKBGawEMAWV03S1c
+```
+
+它刻意做成**不常驻**：
+
+| 约束 | 行为 |
+| --- | --- |
+| 生命周期 | 保存、取消或超时后进程立即退出，不留后台服务 |
+| 链接有效期 | 默认 **60 秒**（`--webui-ttl`），且**只能用一次** |
+| 绑定地址 | 默认 `127.0.0.1`；`0.0.0.0` 必须显式指定 |
+| 凭据 | 页面只改设置；令牌仍要在终端粘贴，不经过网页 |
+| 依赖 | 纯标准库，页面不引用任何外部资源，断网也能开 |
+
+链接用过一次就换成 `HttpOnly; SameSite=Strict` 的会话 cookie，并 303 跳到不带
+token 的地址，所以 token 不会留在浏览器历史里。在 SSH 里运行且链接是回环地址时，
+终端会额外提示两种打开方式（`--webui-host 0.0.0.0`，或在你自己的机器上
+`ssh -L <端口>:127.0.0.1:<端口>`）。
 
 ### 挂载点放哪都行，需要时再开共享
 
@@ -162,6 +196,8 @@ mcloud-fuse setup --no-tui --yes \
 挂载点空闲时，本地只有**元数据映射**，没有云盘文件的副本：
 
 - `ls` / `stat`：只拉当前目录的元数据（带 TTL 缓存），不下载内容；
+- 大目录分片列举：`readdir` 先回第一页（默认 100 条），应用继续读时再拉下一页，
+  打开几万项目的目录不会几十秒没有任何反应；
 - `open()`：只建一个大小已知的稀疏空壳，不下载；
 - `read()`：才按 4MiB 分片发起 Range 请求，只保留读过的块；
 - `write()`：才创建写回暂存 `.wb`，`close` / `fsync` 时才上传；
@@ -216,9 +252,22 @@ mcloud-fuse mount --root /Photos/2026
   "conflict": "copy",
   "install_service": true,
   "allow_other": false,
+  "read_timeout": 90,
+  "write_timeout": 600,
   "version": 1
 }
 ```
+
+**`read_timeout` / `write_timeout`**（秒）是一次 `open`/`read`/`write`/`close` 里
+阻塞 I/O 的硬上限。网络闪断后半开的 TCP 可能很久都不回包，而 FUSE 这一侧
+内核只会一直等——`cat` / `cp` 就卡死且不报错。超时后统一按 `EIO`
+（`Input/output error`）返回，让应用立刻看到失败：
+
+- 默认读 `90`、写 `600`；读要大于分片超时 `MCLOUD_RANGE_TIMEOUT`（60），
+  否则正常慢速下载会被误杀；
+- 链路差、经常需要长时间等待，就把两个值调大；本机网络很好、想更快暴露
+  问题，可以调小；设 `0` 关闭超时（退回「一直等底层请求自己超时」）；
+- 写超时不会丢数据：上传失败的写回仍留在日志里，下次挂载会核对后补传。
 
 `root` 可以是 `/`、`/Photos/2026` 这样的云盘路径，也可以是旧版直接填的 fileId
 （包括 `/synbox` 这类以 `/` 开头的特殊值；路径解析失败时会回退为 fileId）。
@@ -255,6 +304,8 @@ mcloud-fuse mount --root /Photos/2026
 | `MCLOUD_API_RPS` | `5` | 每秒请求上限 |
 | `MCLOUD_EAGER_DOWNLOAD_LIMIT` | `0` | `0`=所有文件按需读；>0 时只对大文件按需读 |
 | `MCLOUD_RANGE_CHUNK` | `4194304` | 按需读分片大小 |
+| `MCLOUD_READ_TIMEOUT` | `90` | 单次 open/read 的硬上限（秒）；超时按 EIO 返回。等同 `config.json` 的 `read_timeout` |
+| `MCLOUD_WRITE_TIMEOUT` | `600` | 单次 write/flush/close 的硬上限（秒）；超时按 EIO 返回并留在待传。等同 `write_timeout` |
 | `MCLOUD_WEB_PART_SIZE` | `104857600` | 上传分片大小 |
 | `MCLOUD_LOG` | `INFO` | 设为 `DEBUG` 看详细调用 |
 
@@ -337,7 +388,7 @@ mcloud-fuse journal retry                # 未挂载时手动补传 pending
 | `Device or resource busy` | 有进程停在挂载点，先 `cd` 出去再 `mcloud-fuse unmount` |
 | `Transport endpoint is not connected` | 进程被强杀后的失效挂载：`fusermount3 -uz <挂载点>` |
 | `df -i` 显示 `-` | 云盘没有 inode 概念，`statfs` 按约定报 0 |
-| `ls` 很慢 | 首次列举要拉全目录；检查 `MCLOUD_API_RPS` 与网络 |
+| `ls` 很慢 | 大目录要游标分页拉完（`ls` 读到 EOF 才输出）；首屏已改成分片返回，若仍慢检查 `MCLOUD_API_RPS` 与网络 |
 | 服务没起来 | `systemctl --user status mcloud-fuse`；`mcloud-fuse doctor` |
 
 自检顺序：`mcloud-fuse doctor` → 看 token 是否有效 → 看 `/dev/fuse` 权限 →

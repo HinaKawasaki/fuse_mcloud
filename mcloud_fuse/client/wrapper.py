@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import requests
 
@@ -139,6 +139,53 @@ class DirectClientWrapper:
             raw_data=item.raw,
         )
 
+    def iter_directory(
+        self,
+        dir_file_id: str,
+        page_limit: int = DEFAULT_PAGE_LIMIT,
+        first_page_limit: Optional[int] = None,
+        max_items: int = MAX_LIST_ITEMS,
+    ) -> Iterator[List[CloudItem]]:
+        """按页列举目录：每次产出一页 ``CloudItem``，由调用方决定什么时候拉下一页。
+
+        这是 ``list_directory`` 的增量版本：FUSE 的 readdir 用它先回一小页，
+        避免大目录几十秒没有任何输出。``first_page_limit`` 只影响第一页大小。
+        """
+        self._ensure_auth()
+        if not dir_file_id:
+            raise MCloudAPIException("目录 fileId 为空，无法列举")
+
+        page_size = self._clamp_page_size(page_limit)
+        first_size = (
+            self._clamp_page_size(first_page_limit) if first_page_limit else page_size
+        )
+        emitted = 0
+        try:
+            for raw_page in self.client.iter_file_pages(
+                dir_file_id, page_size=page_size, first_page_size=first_size
+            ):
+                remaining = max_items - emitted
+                if remaining <= 0:
+                    return
+                page = [
+                    self._to_item(item)
+                    for item in raw_page
+                    if not self._is_deleted(item.file_id)
+                ][:remaining]
+                emitted += len(page)
+                yield page
+                if emitted >= max_items:
+                    return
+        except Web139AuthError as exc:
+            raise _api_error(exc) from exc
+        except Web139Error as exc:
+            raise _api_error(exc) from exc
+
+    @staticmethod
+    def _clamp_page_size(limit: int) -> int:
+        """服务端 pageSize 取值 1..500；超过 500 在部分账号上还会变慢。"""
+        return max(1, min(int(limit), 500))
+
     def list_directory(
         self,
         dir_file_id: str,
@@ -150,15 +197,19 @@ class DirectClientWrapper:
         if not dir_file_id:
             raise MCloudAPIException("目录 fileId 为空，无法列举")
 
-        page_size = max(1, min(int(page_limit), 500))
+        page_size = self._clamp_page_size(page_limit)
         try:
             if not recursive:
                 return [
-                    self._to_item(item)
-                    for item in self._take(
-                        self.client.iter_files(dir_file_id, page_size=page_size), max_items
+                    item
+                    for page in self.iter_directory(
+                        dir_file_id,
+                        page_limit=page_size,
+                        # 一次性列举不需要「首屏快」，别为第一页单开一次小请求
+                        first_page_limit=page_size,
+                        max_items=max_items,
                     )
-                    if not self._is_deleted(item.file_id)
+                    for item in page
                 ]
 
             collected: List[CloudItem] = []
@@ -178,13 +229,6 @@ class DirectClientWrapper:
             raise _api_error(exc) from exc
         except Web139Error as exc:
             raise _api_error(exc) from exc
-
-    @staticmethod
-    def _take(iterator, limit: int):
-        for index, item in enumerate(iterator):
-            if index >= limit:
-                return
-            yield item
 
     def find_child(self, parent_file_id: str, name: str) -> Optional[CloudItem]:
         """在目录里按名字找子项；命中即返回，不做整目录缓存。"""

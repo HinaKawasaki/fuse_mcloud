@@ -35,10 +35,26 @@ class FakeClient:
         self.calls: List[Any] = []
         self.updated_at = "2026-10-01T00:00:00+08:00"
         self.upload_kwargs: List[dict] = []
+        # 每次 /file/list 请求实际用的 pageSize（第一页可以更小）
+        self.page_sizes: List[int] = []
 
-    def iter_files(self, parent_id: str = "/", page_size: int = 100):
-        for item in self.tree.get(parent_id, []):
-            yield WebFile.from_api(item, parent_id)
+    def iter_file_pages(
+        self, parent_id: str = "/", page_size: int = 500, first_page_size=None
+    ):
+        items = self.tree.get(parent_id, [])
+        size = int(first_page_size or page_size)
+        index = 0
+        while index < len(items):
+            self.page_sizes.append(size)
+            yield [WebFile.from_api(item, parent_id) for item in items[index : index + size]]
+            index += size
+            size = page_size
+
+    def iter_files(
+        self, parent_id: str = "/", page_size: int = 100, first_page_size=None
+    ):
+        for page in self.iter_file_pages(parent_id, page_size, first_page_size):
+            yield from page
 
     def find_child(self, parent_id: str, name: str):
         for item in self.tree.get(parent_id, []):
@@ -97,6 +113,38 @@ def test_list_directory_recursive_walks_children():
     wrapper = make_wrapper()
     items = wrapper.list_directory("/", recursive=True)
     assert [i.file_id for i in items] == ["d1", "f1", "f2"]
+
+
+def test_iter_directory_streams_pages_with_smaller_first_page():
+    """增量列举：第一页可以更小，后面按 page_limit 切；页数/条数不丢。"""
+    wrapper = make_wrapper()
+    wrapper.client.tree["/"] = [
+        {"fileId": f"f{i}", "name": f"f{i}.txt", "type": "file", "size": 1}
+        for i in range(120)
+    ]
+
+    pages = list(wrapper.iter_directory("/", page_limit=50, first_page_limit=10))
+
+    assert [len(page) for page in pages] == [10, 50, 50, 10]
+    assert [item.file_id for page in pages for item in page] == [
+        f"f{i}" for i in range(120)
+    ]
+    # 第一页请求 10 条，之后每次 50 条
+    assert wrapper.client.page_sizes == [10, 50, 50, 50]
+
+
+def test_iter_directory_respects_max_items():
+    wrapper = make_wrapper()
+    wrapper.client.tree["/"] = [
+        {"fileId": f"f{i}", "name": f"f{i}.txt", "type": "file", "size": 1}
+        for i in range(120)
+    ]
+    items = [
+        item
+        for page in wrapper.iter_directory("/", page_limit=50, max_items=60)
+        for item in page
+    ]
+    assert len(items) == 60
 
 
 def test_find_child_maps_cloud_item():

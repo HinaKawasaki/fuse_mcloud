@@ -1,5 +1,36 @@
 # Release Notes
 
+## v0.7.0：I/O 硬超时与一次性 Web 设置页
+
+> 升级：无破坏性变更，老 `config.json` 直接可用。唯一的行为变化是「卡住会失败」：
+> 超过上限的读/写按 `EIO` 返回，而不是让 `cat` / `cp` 一直挂着。
+
+### 断线不再「卡死且不报错」
+
+- `open` / `read` / `write` / `flush` / `close` 里的阻塞 I/O 都有墙钟上限，
+  默认**读 90 秒、写 600 秒**，超时按 `EIO`（`Input/output error`）返回；
+- 超时后不是干等：`trio.fail_after` + `abandon_on_cancel` 让工作线程立刻被放手，
+  不再占用 trio 的 40 个线程配额。此前断线几次后所有 FUSE 请求一起排队，
+  表现就是「挂载点莫名其妙整体没反应」；
+- 写超时不会丢数据：写回日志停在 `pending`，下次挂载按证明式核对补传；
+- 两个值都可配：`config.json` 的 `read_timeout` / `write_timeout`、
+  `MCLOUD_READ_TIMEOUT` / `MCLOUD_WRITE_TIMEOUT`、`setup --read-timeout/--write-timeout`；
+  设 `0` 关闭（退回「一直等底层请求自己超时」）；
+- 向导新增第 8 步「I/O 超时」，给了默认 / 宽松 / 激进 / 不限制四档预设。
+
+### 一次性 Web 设置页（不常驻）
+
+- `mcloud-fuse setup` 在交互终端里先问一句：终端向导 / 本机 WebUI / 局域网 WebUI；
+  也可以用 `--ui web` 直接指定，适合 NAS 这类没有桌面的机器；
+- 链接带 128 位随机 token，默认 **60 秒**有效且**只能用一次**；用过即换成
+  `HttpOnly; SameSite=Strict` 会话 cookie，并 303 到不带 token 的地址，token
+  不会留在浏览器历史里；
+- 默认只监听 `127.0.0.1`；`--webui-host 0.0.0.0` 才允许局域网访问，终端会明确
+  提示「同网段拿到链接就能改设置」。在 SSH 里运行时额外打印 `ssh -L` 隧道命令；
+- 保存 / 取消 / 超时后进程立即退出：不注册服务、不后台常驻、不占端口；
+- 页面是纯标准库内联 HTML，不引用任何外部资源（NAS 没外网也能开）；
+- 访问令牌仍然只在终端粘贴，不经过这个临时 HTTP 页面。
+
 ## v0.6.0：任意挂载点、只读共享与写回可靠性
 
 > 升级：无破坏性接口变更，老 `config.json` 直接可用（新字段默认关闭）。
